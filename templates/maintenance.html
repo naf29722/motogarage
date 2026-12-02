@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block subtitle %}Riwayat servis dan jadwal servis berikutnya{% endblock %}
+
+{% block actions %}
+<button class="btn primary" id="btn-add">+ Catat Servis</button>
+{% endblock %}
+
+{% block content %}
+<div class="toolbar">
+  <select id="filter-moto" aria-label="Filter motor"><option value="">Semua motor</option></select>
+  <div class="mini-stats" id="log-summary"></div>
+</div>
+
+<div class="card table-card">
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Tanggal</th>
+          <th>Motor</th>
+          <th>Servis</th>
+          <th class="num">Odometer</th>
+          <th>Bengkel</th>
+          <th>Servis Berikutnya</th>
+          <th class="num">Biaya</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="log-body">
+        <tr><td colspan="8" class="empty-cell">Memuat…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

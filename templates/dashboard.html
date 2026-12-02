@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block head %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" defer></script>
+{% endblock %}
+
+{% block subtitle %}Ringkasan koleksi dan pengeluaran motormu{% endblock %}
+
+{% block content %}
+<section class="stats">
+  <div class="stat"><span class="stat-label">Total Motor</span><strong class="stat-value" data-stat="motorcycles">—</strong></div>
+  <div class="stat"><span class="stat-label">Total Modifikasi</span><strong class="stat-value" data-stat="total_modifications">—</strong></div>
+  <div class="stat"><span class="stat-label">Total Servis</span><strong class="stat-value" data-stat="total_maintenance">—</strong></div>
+  <div class="stat accent"><span class="stat-label">Total Pengeluaran</span><strong class="stat-value" data-stat="total_expenses">—</strong></div>
+</section>
+
+<section class="grid-2">
+  <div class="card">
+    <h2>Pengeluaran Bulanan</h2>
+    <div class="chart-box"><canvas id="chart-monthly"></canvas></div>
+  </div>
+  <div class="card">
+    <h2>Servis Mendatang</h2>
+    <ul class="list" id="upcoming"><li class="empty">Memuat…</li></ul>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Aktivitas Terbaru</h2>
+  <ul class="list" id="recent"><li class="empty">Memuat…</li></ul>
+</section>
+{% endblock %}

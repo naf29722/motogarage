@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+
+{% block subtitle %}Catat semua modifikasi dan biayanya{% endblock %}
+
+{% block actions %}
+<button class="btn primary" id="btn-add">+ Tambah Modifikasi</button>
+{% endblock %}
+
+{% block content %}
+<div class="toolbar">
+  <select id="filter-moto" aria-label="Filter motor"><option value="">Semua motor</option></select>
+  <div class="mini-stats" id="log-summary"></div>
+</div>
+
+<div class="card table-card">
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Tanggal</th>
+          <th>Motor</th>
+          <th>Modifikasi</th>
+          <th>Toko / Bengkel</th>
+          <th class="num">Biaya</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="log-body">
+        <tr><td colspan="6" class="empty-cell">Memuat…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block head %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" defer></script>
+{% endblock %}
+
+{% block subtitle %}Analisis pengeluaran modifikasi dan servis{% endblock %}
+
+{% block content %}
+<section class="stats">
+  <div class="stat accent"><span class="stat-label">Total Pengeluaran</span><strong class="stat-value" data-stat="total_expenses">—</strong></div>
+  <div class="stat"><span class="stat-label">Modifikasi</span><strong class="stat-value" data-stat="total_modifications">—</strong></div>
+  <div class="stat"><span class="stat-label">Servis</span><strong class="stat-value" data-stat="total_maintenance">—</strong></div>
+  <div class="stat"><span class="stat-label">Rata-rata per Motor</span><strong class="stat-value" data-stat="average">—</strong></div>
+</section>
+
+<section class="card">
+  <h2>Pengeluaran per Bulan</h2>
+  <div class="chart-box"><canvas id="chart-monthly"></canvas></div>
+</section>
+
+<section class="grid-2">
+  <div class="card">
+    <h2>Pengeluaran per Motor</h2>
+    <div class="chart-box"><canvas id="chart-moto"></canvas></div>
+  </div>
+  <div class="card">
+    <h2>Modifikasi per Kategori</h2>
+    <div class="chart-box"><canvas id="chart-category"></canvas></div>
+  </div>
+</section>
+
+<section class="card table-card">
+  <h2 class="card-title">Rincian per Motor</h2>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Motor</th>
+          <th class="num">Modifikasi</th>
+          <th class="num">Servis</th>
+          <th class="num">Total</th>
+        </tr>
+      </thead>
+      <tbody id="moto-breakdown">
+        <tr><td colspan="4" class="empty-cell">Memuat…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

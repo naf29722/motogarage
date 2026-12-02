@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block subtitle %}Preferensi aplikasi dan pengelolaan data{% endblock %}
+
+{% block content %}
+<section class="card">
+  <h2>Preferensi</h2>
+  <form id="settings-form" class="form-grid">
+    <div class="field">
+      <label for="owner_name">Nama Pemilik</label>
+      <input id="owner_name" name="owner_name" maxlength="60" placeholder="Nama kamu">
+    </div>
+    <div class="field">
+      <label for="currency">Mata Uang</label>
+      <select id="currency" name="currency">
+        <option value="IDR">IDR – Rupiah</option>
+        <option value="USD">USD – US Dollar</option>
+        <option value="EUR">EUR – Euro</option>
+        <option value="SGD">SGD – Singapore Dollar</option>
+        <option value="MYR">MYR – Ringgit</option>
+      </select>
+    </div>
+    <div class="field wide">
+      <label for="service_interval_days">Interval Servis (hari)</label>
+      <input id="service_interval_days" name="service_interval_days" type="number" min="0" step="1" placeholder="90">
+      <small>Dipakai untuk mengisi otomatis tanggal servis berikutnya. Isi 0 untuk menonaktifkan.</small>
+    </div>
+    <div class="form-actions wide">
+      <button type="submit" class="btn primary">Simpan Pengaturan</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Data</h2>
+  <p class="muted-text">Unduh cadangan data dalam format JSON, atau pulihkan dari file cadangan sebelumnya.</p>
+  <div class="btn-row">
+    <a class="btn ghost" href="/api/export" download>Export Backup</a>
+    <button class="btn ghost" id="btn-import" type="button">Import Backup</button>
+    <input type="file" id="import-file" accept="application/json,.json" hidden>
+  </div>
+</section>
+
+<section class="card danger-zone">
+  <h2>Zona Berbahaya</h2>
+  <p class="muted-text">Menghapus semua data motor, modifikasi, dan servis. Tindakan ini tidak bisa dibatalkan, jadi export backup dulu.</p>
+  <div class="btn-row">
+    <button class="btn danger" id="btn-reset" type="button">Hapus Semua Data</button>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Akun</h2>
+  <p class="muted-text">Username dan password login diatur lewat environment variable <code>APP_USERNAME</code> dan <code>APP_PASSWORD</code> (di Vercel: Project Settings → Environment Variables).</p>
+</section>
+{% endblock %}

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+
+{% block subtitle %}Koleksi motor pribadimu{% endblock %}
+
+{% block actions %}
+<button class="btn primary" id="btn-add">+ Tambah Motor</button>
+{% endblock %}
+
+{% block content %}
+<section id="garage-list" class="moto-grid" aria-live="polite">
+  <p class="empty">Memuat…</p>
+</section>
+{% endblock %}
