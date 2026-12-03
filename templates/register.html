@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daftar · MotoGarage</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ff6a00'/%3E%3Ctext x='16' y='23' font-size='20' font-weight='800' text-anchor='middle' fill='%23111'%3EM%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <div class="brand center"><span class="brand-mark">M</span><span>Moto<b>Garage</b></span></div>
+    <h1>Buat akun baru</h1>
+    <p class="muted-text">Mulai dengan garasi kosong milikmu sendiri.</p>
+
+    {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+    {% if not closed %}
+    <form method="post" class="login-form">
+      <div class="field">
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" autocapitalize="none"
+               minlength="3" maxlength="30" pattern="[a-zA-Z0-9_]+" required autofocus>
+        <small>3–30 karakter: huruf, angka, atau underscore.</small>
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="new-password"
+               minlength="8" maxlength="128" required>
+        <small>Minimal 8 karakter.</small>
+      </div>
+      <div class="field">
+        <label for="confirm">Ulangi Password</label>
+        <input id="confirm" name="confirm" type="password" autocomplete="new-password"
+               minlength="8" maxlength="128" required>
+      </div>
+      <button class="btn primary block" type="submit">Daftar</button>
+    </form>
+    {% endif %}
+
+    <p class="muted-text" style="text-align:center;margin:18px 0 0">
+      Sudah punya akun? <a href="/login" style="color:var(--accent-2)">Masuk</a>
+    </p>
+  </main>
+</body>
+</html>

@@ -1,36 +1,35 @@
 """
 MotoGarage - Motorcycle Garage Management System
-Backend: Flask + PostgreSQL (siap deploy ke Vercel)
+Backend: Flask + PostgreSQL (Supabase) - multi-user
 
-Konfigurasi:
-    Set environment variable DATABASE_URL (atau POSTGRES_URL), contoh:
-    postgresql://user:password@host/dbname?sslmode=require
+Environment variable:
+    DATABASE_URL        connection string PostgreSQL (Supabase Transaction Pooler)
+    SECRET_KEY          string acak panjang untuk menandatangani cookie sesi
+    APP_PASSWORD        dipakai SEKALI: password awal akun 'admin' hasil migrasi.
+                        Setelah login pertama, password disimpan sebagai hash
+                        di database dan diganti lewat halaman /account.
+    ALLOW_REGISTRATION  "true" (default) / "false" untuk menutup pendaftaran
 
-    Database gratis yang cocok: Neon (via Vercel Marketplace) atau Supabase.
-    Jika memakai Neon dari Vercel Marketplace, variabel ini terisi otomatis.
-
-    Login (satu pengguna), semuanya lewat environment variable:
-    SECRET_KEY    string acak panjang untuk menandatangani cookie sesi
-    APP_USERNAME  username login (default: admin)
-    APP_PASSWORD  password login (wajib diisi)
+Skema database dibuat lewat supabase_migration_multiuser.sql (SQL Editor Supabase).
 
 Jalankan lokal:
     pip install -r requirements.txt
-    cp .env.example .env   # isi DATABASE_URL
-    python app.py
+    python api/index.py
 """
 
 import hmac
 import os
+import re
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import psycopg2
-from flask import Flask, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
 from flask.json.provider import DefaultJSONProvider
 from jinja2 import TemplateNotFound
 from psycopg2.extras import RealDictCursor
+from werkzeug.security import check_password_hash, generate_password_hash
 
 try:  # opsional: baca file .env saat development lokal
     from dotenv import load_dotenv
@@ -43,6 +42,13 @@ except ImportError:
 # Konfigurasi
 # ---------------------------------------------------------------------------
 DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
+IS_VERCEL = bool(os.environ.get("VERCEL"))
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+ALLOW_REGISTRATION = os.environ.get("ALLOW_REGISTRATION", "true").strip().lower() not in ("false", "0", "no")
+
+PW_METHOD = "pbkdf2:sha256"
+USERNAME_RE = re.compile(r"^[a-z0-9_]{3,30}$")
+CURRENCIES = {"IDR", "USD", "EUR", "SGD", "MYR"}
 
 
 class AppJSONProvider(DefaultJSONProvider):
@@ -59,11 +65,7 @@ class AppJSONProvider(DefaultJSONProvider):
         return DefaultJSONProvider.default(o)
 
 
-IS_VERCEL = bool(os.environ.get("VERCEL"))
-APP_USERNAME = os.environ.get("APP_USERNAME", "admin")
-APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
-
-# Aset statis ada di folder public/ (di Vercel folder ini dilayani langsung oleh CDN)
+# Aset statis ada di folder public/ (di Vercel dilayani langsung oleh CDN)
 app = Flask(__name__, static_folder="../public", static_url_path="", template_folder="../templates")
 app.json = AppJSONProvider(app)
 app.config.update(
@@ -76,59 +78,8 @@ app.config.update(
 )
 
 # ---------------------------------------------------------------------------
-# Skema tabel dan aturan validasi
+# Aturan validasi per tabel (whitelist kolom)
 # ---------------------------------------------------------------------------
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS motorcycles (
-    id             SERIAL PRIMARY KEY,
-    brand          TEXT NOT NULL,
-    model          TEXT NOT NULL,
-    year           INTEGER,
-    plate          TEXT,
-    color          TEXT,
-    engine_cc      INTEGER,
-    odometer       INTEGER DEFAULT 0,
-    purchase_price NUMERIC(14,2) DEFAULT 0,
-    purchase_date  DATE,
-    notes          TEXT,
-    created_at     TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS modifications (
-    id            SERIAL PRIMARY KEY,
-    motorcycle_id INTEGER NOT NULL REFERENCES motorcycles(id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,
-    category      TEXT,
-    cost          NUMERIC(14,2) DEFAULT 0,
-    date          DATE,
-    shop          TEXT,
-    notes         TEXT,
-    created_at    TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS maintenance (
-    id                SERIAL PRIMARY KEY,
-    motorcycle_id     INTEGER NOT NULL REFERENCES motorcycles(id) ON DELETE CASCADE,
-    service_type      TEXT NOT NULL,
-    cost              NUMERIC(14,2) DEFAULT 0,
-    date              DATE,
-    odometer          INTEGER,
-    workshop          TEXT,
-    next_service_odometer INTEGER,
-    notes             TEXT,
-    created_at        TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS settings (
-    key   TEXT PRIMARY KEY,
-    value TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_mod_moto ON modifications(motorcycle_id);
-CREATE INDEX IF NOT EXISTS idx_mnt_moto ON maintenance(motorcycle_id);
-"""
-
-# Whitelist kolom per tabel: required, text, int, float, date
 TABLES = {
     "motorcycles": {
         "required": ["brand", "model"],
@@ -147,10 +98,18 @@ TABLES = {
     "maintenance": {
         "required": ["motorcycle_id", "service_type"],
         "text": ["service_type", "workshop", "notes"],
-        "int": ["motorcycle_id", "odometer", "next_service_odometer"], 
+        "int": ["motorcycle_id", "odometer", "next_service_odometer"],
         "float": ["cost"],
         "date": ["date"],
- },
+    },
+}
+
+# Klausa kepemilikan: motorcycles punya user_id; modifications & maintenance
+# dimiliki lewat motor induknya. Parameter-nya selalu satu: id user.
+OWNED = {
+    "motorcycles": "user_id = %s",
+    "modifications": "motorcycle_id IN (SELECT id FROM motorcycles WHERE user_id = %s)",
+    "maintenance": "motorcycle_id IN (SELECT id FROM motorcycles WHERE user_id = %s)",
 }
 
 DEFAULT_SETTINGS = {
@@ -175,9 +134,6 @@ class ConfigError(Exception):
 # ---------------------------------------------------------------------------
 # Database helpers
 # ---------------------------------------------------------------------------
-_schema_ready = False
-
-
 def get_db():
     if "db" not in g:
         if not DATABASE_URL:
@@ -211,24 +167,25 @@ def fetchone(sql, params=()):
     return dict(row) if row else None
 
 
-def ensure_schema():
-    """Buat tabel dan pengaturan default sekali per instance (aman dipanggil berulang)."""
-    global _schema_ready
-    if _schema_ready:
-        return
-    db = get_db()
-    cur = db.cursor()
-    cur.execute(SCHEMA)
-    for key, value in DEFAULT_SETTINGS.items():
-        cur.execute(
-            "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
-            (key, value),
-        )
-    db.commit()
-    _schema_ready = True
+# ---------------------------------------------------------------------------
+# Autentikasi (multi-user)
+# ---------------------------------------------------------------------------
+PUBLIC_ENDPOINTS = {"static", "page_login", "page_register", "api_health"}
 
 
-PUBLIC_ENDPOINTS = {"static", "page_login", "api_health"}
+def uid():
+    return session["uid"]
+
+
+def _same(a, b):
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def start_session(user_id, username):
+    session.clear()
+    session["uid"] = user_id
+    session["username"] = username
+    session.permanent = True
 
 
 @app.before_request
@@ -236,13 +193,24 @@ def guard():
     """Semua halaman dan API wajib login, kecuali endpoint publik."""
     if request.endpoint is None or request.endpoint in PUBLIC_ENDPOINTS:
         return None
-    if not session.get("auth"):
+    if not session.get("uid"):
         if request.path.startswith("/api/"):
             return jsonify({"error": "Belum login."}), 401
         return redirect(url_for("page_login"))
-    if request.path.startswith("/api/"):
-        ensure_schema()
     return None
+
+
+@app.after_request
+def no_store(response):
+    # Jangan cache halaman/API: aman untuk perangkat yang dipakai bergantian
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.context_processor
+def inject_globals():
+    return {"current_username": session.get("username"), "allow_registration": ALLOW_REGISTRATION}
 
 
 # ---------------------------------------------------------------------------
@@ -304,8 +272,33 @@ def clean_payload(table, data, partial=False):
     return cleaned
 
 
-def motorcycle_exists(moto_id):
-    return fetchone("SELECT 1 AS ok FROM motorcycles WHERE id = %s", (moto_id,)) is not None
+def validate_setting(key, value):
+    value = str(value).strip()
+    if key == "currency" and value not in CURRENCIES:
+        raise ValidationError("Mata uang tidak didukung.")
+    if key in ("service_interval_km", "service_interval_days"):
+        value = value or "0"
+        if not value.isdigit() or len(value) > 7:
+            raise ValidationError(f"'{key}' harus berupa angka bulat.")
+    if key == "owner_name":
+        value = value[:60]
+    return value
+
+
+def owns_motorcycle(moto_id):
+    row = fetchone("SELECT 1 AS ok FROM motorcycles WHERE id = %s AND user_id = %s", (moto_id, uid()))
+    return row is not None
+
+
+def bump_odometer(moto_id, odometer):
+    """Odometer motor tidak pernah turun; naik otomatis saat servis mencatat km lebih tinggi."""
+    if odometer is None:
+        return
+    execute(
+        "UPDATE motorcycles SET odometer = GREATEST(COALESCE(odometer, 0), %s) "
+        "WHERE id = %s AND user_id = %s",
+        (odometer, moto_id, uid()),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -335,21 +328,20 @@ def handle_404(_err):
 
 
 # ---------------------------------------------------------------------------
-# Generic CRUD
+# Generic CRUD (semua query dibatasi ke data milik user yang login)
 # ---------------------------------------------------------------------------
 def list_items(table, order="id DESC"):
+    sql = f"SELECT * FROM {table} WHERE {OWNED[table]}"
+    params = [uid()]
     moto_id = request.args.get("motorcycle_id", type=int)
     if moto_id and table != "motorcycles":
-        rows = fetchall(
-            f"SELECT * FROM {table} WHERE motorcycle_id = %s ORDER BY {order}", (moto_id,)
-        )
-    else:
-        rows = fetchall(f"SELECT * FROM {table} ORDER BY {order}")
-    return jsonify(rows)
+        sql += " AND motorcycle_id = %s"
+        params.append(moto_id)
+    return jsonify(fetchall(f"{sql} ORDER BY {order}", params))
 
 
 def get_item(table, item_id):
-    row = fetchone(f"SELECT * FROM {table} WHERE id = %s", (item_id,))
+    row = fetchone(f"SELECT * FROM {table} WHERE id = %s AND {OWNED[table]}", (item_id, uid()))
     if row is None:
         return jsonify({"error": "Data tidak ditemukan."}), 404
     return jsonify(row)
@@ -357,7 +349,9 @@ def get_item(table, item_id):
 
 def create_item(table):
     data = clean_payload(table, request.get_json(silent=True))
-    if table != "motorcycles" and not motorcycle_exists(data["motorcycle_id"]):
+    if table == "motorcycles":
+        data["user_id"] = uid()
+    elif not owns_motorcycle(data["motorcycle_id"]):
         raise ValidationError("Motor tidak ditemukan.")
 
     columns = ", ".join(data.keys())
@@ -367,6 +361,8 @@ def create_item(table):
         list(data.values()),
     )
     row = dict(cur.fetchone())
+    if table == "maintenance":
+        bump_odometer(row["motorcycle_id"], row["odometer"])
     get_db().commit()
     return jsonify(row), 201
 
@@ -379,23 +375,27 @@ def update_item(table, item_id):
     for field in TABLES[table]["required"]:
         if field in data and data[field] in (None, ""):
             raise ValidationError(f"'{field}' wajib diisi.")
-    if table != "motorcycles" and "motorcycle_id" in data and not motorcycle_exists(data["motorcycle_id"]):
+    if table != "motorcycles" and "motorcycle_id" in data and not owns_motorcycle(data["motorcycle_id"]):
         raise ValidationError("Motor tidak ditemukan.")
 
     assignments = ", ".join(f"{col} = %s" for col in data)
     cur = execute(
-        f"UPDATE {table} SET {assignments} WHERE id = %s RETURNING *",
-        [*data.values(), item_id],
+        f"UPDATE {table} SET {assignments} WHERE id = %s AND {OWNED[table]} RETURNING *",
+        [*data.values(), item_id, uid()],
     )
     row = cur.fetchone()
-    get_db().commit()
     if row is None:
+        get_db().rollback()
         return jsonify({"error": "Data tidak ditemukan."}), 404
-    return jsonify(dict(row))
+    row = dict(row)
+    if table == "maintenance":
+        bump_odometer(row["motorcycle_id"], row["odometer"])
+    get_db().commit()
+    return jsonify(row)
 
 
 def delete_item(table, item_id):
-    cur = execute(f"DELETE FROM {table} WHERE id = %s RETURNING id", (item_id,))
+    cur = execute(f"DELETE FROM {table} WHERE id = %s AND {OWNED[table]} RETURNING id", (item_id, uid()))
     row = cur.fetchone()
     get_db().commit()
     if row is None:
@@ -414,8 +414,10 @@ def api_motorcycles_list():
                COALESCE((SELECT SUM(cost) FROM modifications WHERE motorcycle_id = m.id), 0) AS total_modifications,
                COALESCE((SELECT SUM(cost) FROM maintenance   WHERE motorcycle_id = m.id), 0) AS total_maintenance
         FROM motorcycles m
+        WHERE m.user_id = %s
         ORDER BY m.id DESC
-        """
+        """,
+        (uid(),),
     )
     for row in rows:
         row["total_spent"] = row["total_modifications"] + row["total_maintenance"]
@@ -499,20 +501,27 @@ def api_maintenance_delete(item_id):
 
 
 # ---------------------------------------------------------------------------
-# API: Summary / Analytics (total dihitung otomatis lewat SQL)
+# API: Summary / Analytics (total dihitung otomatis lewat SQL, per user)
 # ---------------------------------------------------------------------------
 @app.get("/api/summary")
 def api_summary():
+    p = {"u": uid()}
+
     totals = fetchone(
         """
         SELECT
-            (SELECT COUNT(*) FROM motorcycles)                         AS motorcycles,
-            (SELECT COALESCE(SUM(cost), 0) FROM modifications)         AS total_modifications,
-            (SELECT COALESCE(SUM(cost), 0) FROM maintenance)           AS total_maintenance,
-            (SELECT COALESCE(SUM(purchase_price), 0) FROM motorcycles) AS total_purchase,
-            (SELECT COUNT(*) FROM modifications)                       AS modification_count,
-            (SELECT COUNT(*) FROM maintenance)                         AS maintenance_count
-        """
+            (SELECT COUNT(*) FROM motorcycles WHERE user_id = %(u)s) AS motorcycles,
+            (SELECT COALESCE(SUM(x.cost), 0) FROM modifications x
+               JOIN motorcycles m ON m.id = x.motorcycle_id WHERE m.user_id = %(u)s) AS total_modifications,
+            (SELECT COALESCE(SUM(x.cost), 0) FROM maintenance x
+               JOIN motorcycles m ON m.id = x.motorcycle_id WHERE m.user_id = %(u)s) AS total_maintenance,
+            (SELECT COALESCE(SUM(purchase_price), 0) FROM motorcycles WHERE user_id = %(u)s) AS total_purchase,
+            (SELECT COUNT(*) FROM modifications x
+               JOIN motorcycles m ON m.id = x.motorcycle_id WHERE m.user_id = %(u)s) AS modification_count,
+            (SELECT COUNT(*) FROM maintenance x
+               JOIN motorcycles m ON m.id = x.motorcycle_id WHERE m.user_id = %(u)s) AS maintenance_count
+        """,
+        p,
     )
     totals["total_expenses"] = totals["total_modifications"] + totals["total_maintenance"]
 
@@ -522,8 +531,10 @@ def api_summary():
                COALESCE((SELECT SUM(cost) FROM modifications WHERE motorcycle_id = m.id), 0) AS modifications,
                COALESCE((SELECT SUM(cost) FROM maintenance   WHERE motorcycle_id = m.id), 0) AS maintenance
         FROM motorcycles m
+        WHERE m.user_id = %(u)s
         ORDER BY m.id
-        """
+        """,
+        p,
     )
 
     monthly = fetchall(
@@ -532,36 +543,50 @@ def api_summary():
                SUM(modifications) AS modifications,
                SUM(maintenance)   AS maintenance
         FROM (
-            SELECT to_char(date, 'YYYY-MM') AS month, cost AS modifications, 0 AS maintenance
-            FROM modifications WHERE date IS NOT NULL
+            SELECT to_char(x.date, 'YYYY-MM') AS month, x.cost AS modifications, 0 AS maintenance
+            FROM modifications x JOIN motorcycles m ON m.id = x.motorcycle_id
+            WHERE m.user_id = %(u)s AND x.date IS NOT NULL
             UNION ALL
-            SELECT to_char(date, 'YYYY-MM') AS month, 0 AS modifications, cost AS maintenance
-            FROM maintenance WHERE date IS NOT NULL
+            SELECT to_char(x.date, 'YYYY-MM') AS month, 0 AS modifications, x.cost AS maintenance
+            FROM maintenance x JOIN motorcycles m ON m.id = x.motorcycle_id
+            WHERE m.user_id = %(u)s AND x.date IS NOT NULL
         ) AS t
         GROUP BY month
         ORDER BY month
-        """
+        """,
+        p,
     )
 
     by_category = fetchall(
         """
-        SELECT COALESCE(category, 'Lainnya') AS category, SUM(cost) AS total
-        FROM modifications
-        GROUP BY COALESCE(category, 'Lainnya')
+        SELECT COALESCE(x.category, 'Lainnya') AS category, SUM(x.cost) AS total
+        FROM modifications x JOIN motorcycles m ON m.id = x.motorcycle_id
+        WHERE m.user_id = %(u)s
+        GROUP BY COALESCE(x.category, 'Lainnya')
         ORDER BY total DESC
-        """
+        """,
+        p,
     )
 
+    # Servis terbaru per motor + jenis servis (catatan lama yang sudah digantikan
+    # tidak ikut). Yang sudah lewat target tetap tampil, urut dari yang paling mendesak.
     upcoming_services = fetchall(
         """
-        SELECT s.id, s.motorcycle_id, m.brand, m.model, m.odometer AS current_odometer,
-               s.service_type, s.next_service_odometer
-        FROM maintenance s
-        JOIN motorcycles m ON m.id = s.motorcycle_id
-        WHERE s.next_service_odometer IS NOT NULL AND s.next_service_odometer >= m.odometer
-        ORDER BY (s.next_service_odometer - m.odometer) ASC
+        SELECT * FROM (
+            SELECT DISTINCT ON (s.motorcycle_id, s.service_type)
+                   s.id, s.motorcycle_id, m.brand, m.model,
+                   COALESCE(m.odometer, 0) AS current_odometer,
+                   s.service_type, s.next_service_odometer
+            FROM maintenance s
+            JOIN motorcycles m ON m.id = s.motorcycle_id
+            WHERE m.user_id = %(u)s
+            ORDER BY s.motorcycle_id, s.service_type, s.date DESC NULLS LAST, s.id DESC
+        ) AS latest
+        WHERE next_service_odometer IS NOT NULL
+        ORDER BY (next_service_odometer - current_odometer) ASC
         LIMIT 5
-        """
+        """,
+        p,
     )
 
     return jsonify(
@@ -573,13 +598,29 @@ def api_summary():
             "upcoming_services": upcoming_services,
         }
     )
+
+
 # ---------------------------------------------------------------------------
-# API: Settings
+# API: Settings (per user)
 # ---------------------------------------------------------------------------
+def load_settings():
+    rows = fetchall("SELECT key, value FROM settings WHERE user_id = %s", (uid(),))
+    merged = dict(DEFAULT_SETTINGS)
+    merged.update({r["key"]: r["value"] for r in rows if r["key"] in DEFAULT_SETTINGS})
+    return merged
+
+
+def save_setting(key, value):
+    execute(
+        "INSERT INTO settings (user_id, key, value) VALUES (%s, %s, %s) "
+        "ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value",
+        (uid(), key, value),
+    )
+
+
 @app.get("/api/settings")
 def api_settings_get():
-    rows = fetchall("SELECT key, value FROM settings")
-    return jsonify({r["key"]: r["value"] for r in rows})
+    return jsonify(load_settings())
 
 
 @app.put("/api/settings")
@@ -587,31 +628,34 @@ def api_settings_update():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         raise ValidationError("Body harus berupa JSON object.")
-    for key in data:
+    cleaned = {}
+    for key, value in data.items():
         if key not in DEFAULT_SETTINGS:
             raise ValidationError(f"Pengaturan '{key}' tidak dikenal.")
-    for key, value in data.items():
-        execute(
-            "INSERT INTO settings (key, value) VALUES (%s, %s) "
-            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            (key, str(value)),
-        )
+        cleaned[key] = validate_setting(key, value)
+    for key, value in cleaned.items():
+        save_setting(key, value)
     get_db().commit()
-    return api_settings_get()
+    return jsonify(load_settings())
 
 
 # ---------------------------------------------------------------------------
-# API: Export / Import / Reset (backup data)
+# API: Export / Import / Reset (hanya data milik user yang login)
 # ---------------------------------------------------------------------------
 @app.get("/api/export")
 def api_export():
+    u = (uid(),)
     payload = {
         "app": "MotoGarage",
         "exported_at": datetime.now().isoformat(timespec="seconds"),
-        "motorcycles": fetchall("SELECT * FROM motorcycles ORDER BY id"),
-        "modifications": fetchall("SELECT * FROM modifications ORDER BY id"),
-        "maintenance": fetchall("SELECT * FROM maintenance ORDER BY id"),
-        "settings": {r["key"]: r["value"] for r in fetchall("SELECT key, value FROM settings")},
+        "motorcycles": fetchall(
+            "SELECT id, brand, model, year, plate, color, engine_cc, odometer, purchase_price, "
+            "purchase_date, notes FROM motorcycles WHERE user_id = %s ORDER BY id", u),
+        "modifications": fetchall(
+            f"SELECT * FROM modifications WHERE {OWNED['modifications']} ORDER BY id", u),
+        "maintenance": fetchall(
+            f"SELECT * FROM maintenance WHERE {OWNED['maintenance']} ORDER BY id", u),
+        "settings": load_settings(),
     }
     response = jsonify(payload)
     response.headers["Content-Disposition"] = "attachment; filename=motogarage-backup.json"
@@ -620,44 +664,49 @@ def api_export():
 
 @app.post("/api/import")
 def api_import():
-    """Ganti seluruh data dengan isi file backup (id lama dipertahankan)."""
+    """Ganti seluruh data MILIKMU dengan isi file backup. ID baru dibuat otomatis
+    (tidak bentrok dengan user lain) dan relasi motor-modifikasi-servis dipetakan ulang."""
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or data.get("app") != "MotoGarage":
         raise ValidationError("File backup tidak valid.")
 
     db = get_db()
     try:
-        execute("DELETE FROM maintenance")
-        execute("DELETE FROM modifications")
-        execute("DELETE FROM motorcycles")
+        execute("DELETE FROM motorcycles WHERE user_id = %s", (uid(),))  # modifikasi & servis ikut terhapus
 
-        for table in ("motorcycles", "modifications", "maintenance"):
+        id_map = {}
+        for item in data.get("motorcycles", []):
+            cleaned = clean_payload("motorcycles", item)
+            cleaned["user_id"] = uid()
+            columns = ", ".join(cleaned.keys())
+            placeholders = ", ".join(["%s"] * len(cleaned))
+            cur = execute(
+                f"INSERT INTO motorcycles ({columns}) VALUES ({placeholders}) RETURNING id",
+                list(cleaned.values()),
+            )
+            id_map[int(item["id"])] = cur.fetchone()["id"]
+
+        for table in ("modifications", "maintenance"):
             for item in data.get(table, []):
-                cleaned = clean_payload(table, item)
-                if "id" in item:
-                    cleaned["id"] = int(item["id"])
+                new_moto = id_map.get(int(item.get("motorcycle_id", -1)))
+                if new_moto is None:
+                    raise ValidationError("ada catatan yang motornya tidak ada di file backup.")
+                cleaned = clean_payload(table, {**item, "motorcycle_id": new_moto})
                 columns = ", ".join(cleaned.keys())
                 placeholders = ", ".join(["%s"] * len(cleaned))
                 execute(
                     f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
                     list(cleaned.values()),
                 )
-            # sinkronkan sequence setelah insert dengan id eksplisit
-            execute(
-                f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
-                f"COALESCE((SELECT MAX(id) FROM {table}), 1), "
-                f"(SELECT MAX(id) FROM {table}) IS NOT NULL)"
-            )
 
         for key, value in (data.get("settings") or {}).items():
             if key in DEFAULT_SETTINGS:
-                execute(
-                    "INSERT INTO settings (key, value) VALUES (%s, %s) "
-                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    (key, str(value)),
-                )
+                try:
+                    save_setting(key, validate_setting(key, value))
+                except ValidationError:
+                    continue
         db.commit()
-    except (ValidationError, psycopg2.Error, ValueError, TypeError) as exc:
+    except (ValidationError, psycopg2.Error, KeyError, ValueError, TypeError) as exc:
         db.rollback()
         if isinstance(exc, psycopg2.Error):
             app.logger.error("Import error: %s", exc)
@@ -669,9 +718,7 @@ def api_import():
 
 @app.post("/api/reset")
 def api_reset():
-    execute("DELETE FROM maintenance")
-    execute("DELETE FROM modifications")
-    execute("DELETE FROM motorcycles")
+    execute("DELETE FROM motorcycles WHERE user_id = %s", (uid(),))  # modifikasi & servis ikut terhapus
     get_db().commit()
     return jsonify({"reset": True})
 
@@ -691,6 +738,7 @@ PAGES = {
     "maintenance": ("/maintenance", "Maintenance Log"),
     "analytics": ("/analytics", "Expense Analytics"),
     "settings": ("/settings", "Settings"),
+    "account": ("/account", "Akun"),
 }
 
 
@@ -736,32 +784,100 @@ def page_settings():
     return render_page("settings")
 
 
+@app.get("/account")
+def page_account():
+    return render_page("account")
+
+
 # ---------------------------------------------------------------------------
-# Login / Logout (satu pengguna, kredensial dari environment variable)
+# Login / Register / Logout / Ganti password
 # ---------------------------------------------------------------------------
-def _same(a, b):
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+_dummy_hash = None
+
+
+def _burn_hash_time(password):
+    """Samakan waktu proses saat username tidak ditemukan (cegah tebakan username)."""
+    global _dummy_hash
+    if _dummy_hash is None:
+        _dummy_hash = generate_password_hash("dummy-password", method=PW_METHOD)
+    check_password_hash(_dummy_hash, password)
 
 
 @app.route("/login", methods=["GET", "POST"])
 def page_login():
     error = None
     if request.method == "POST":
-        if not APP_PASSWORD or not app.config.get("SECRET_KEY"):
-            error = "Server belum dikonfigurasi: isi APP_PASSWORD dan SECRET_KEY."
+        username = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        if not app.config.get("SECRET_KEY"):
+            error = "Server belum dikonfigurasi: isi SECRET_KEY."
         else:
-            user_ok = _same(request.form.get("username", ""), APP_USERNAME)
-            pass_ok = _same(request.form.get("password", ""), APP_PASSWORD)
-            if user_ok and pass_ok:
-                session.clear()
-                session["auth"] = True
-                session.permanent = True
+            user = fetchone(
+                "SELECT id, username, password_hash FROM users WHERE lower(username) = %s", (username,)
+            )
+            ok = False
+            if user is None:
+                _burn_hash_time(password)
+            elif user["password_hash"] == "!":
+                # Akun hasil migrasi (admin) yang belum punya password:
+                # login pertama memakai APP_PASSWORD, lalu disimpan sebagai hash.
+                if APP_PASSWORD and _same(password, APP_PASSWORD):
+                    execute(
+                        "UPDATE users SET password_hash = %s WHERE id = %s AND password_hash = '!'",
+                        (generate_password_hash(password, method=PW_METHOD), user["id"]),
+                    )
+                    get_db().commit()
+                    ok = True
+            else:
+                ok = check_password_hash(user["password_hash"], password)
+
+            if ok:
+                start_session(user["id"], user["username"])
                 return redirect(url_for("page_dashboard"))
             time.sleep(1)  # perlambat tebakan password
             error = "Username atau password salah."
-    elif session.get("auth"):
+    elif session.get("uid"):
         return redirect(url_for("page_dashboard"))
     return render_template("login.html", error=error)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def page_register():
+    if session.get("uid"):
+        return redirect(url_for("page_dashboard"))
+    if not ALLOW_REGISTRATION:
+        return render_template("register.html", error="Pendaftaran sedang ditutup.", closed=True), 403
+
+    error = None
+    if request.method == "POST":
+        username = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        confirm = request.form.get("confirm", "")
+        if not app.config.get("SECRET_KEY"):
+            error = "Server belum dikonfigurasi: isi SECRET_KEY."
+        elif not USERNAME_RE.match(username):
+            error = "Username 3-30 karakter: huruf kecil, angka, atau underscore."
+        elif not 8 <= len(password) <= 128:
+            error = "Password minimal 8 karakter."
+        elif password != confirm:
+            error = "Konfirmasi password tidak sama."
+        else:
+            row = fetchone(
+                "INSERT INTO users (username, password_hash) VALUES (%s, %s) "
+                "ON CONFLICT (lower(username)) DO NOTHING RETURNING id",
+                (username, generate_password_hash(password, method=PW_METHOD)),
+            )
+            if row is None:
+                error = "Username sudah dipakai."
+            else:
+                execute(
+                    "INSERT INTO settings (user_id, key, value) VALUES (%s, 'owner_name', %s)",
+                    (row["id"], username),
+                )
+                get_db().commit()
+                start_session(row["id"], username)
+                return redirect(url_for("page_dashboard"))
+    return render_template("register.html", error=error, closed=False)
 
 
 @app.post("/logout")
@@ -770,8 +886,32 @@ def do_logout():
     return redirect(url_for("page_login"))
 
 
+@app.post("/account/password")
+def do_change_password():
+    current = request.form.get("current_password", "")
+    new = request.form.get("new_password", "")
+    confirm = request.form.get("confirm_password", "")
+    user = fetchone("SELECT password_hash FROM users WHERE id = %s", (uid(),))
+
+    if not user or not check_password_hash(user["password_hash"], current):
+        time.sleep(1)
+        flash("Password saat ini salah.", "error")
+    elif not 8 <= len(new) <= 128:
+        flash("Password baru minimal 8 karakter.", "error")
+    elif new != confirm:
+        flash("Konfirmasi password baru tidak sama.", "error")
+    else:
+        execute(
+            "UPDATE users SET password_hash = %s WHERE id = %s",
+            (generate_password_hash(new, method=PW_METHOD), uid()),
+        )
+        get_db().commit()
+        flash("Password berhasil diganti.", "success")
+    return redirect(url_for("page_account"))
+
+
 # ---------------------------------------------------------------------------
-# Entry point (lokal). Di Vercel, variabel `app` dipakai langsung.
+# Entry point (lokal). Di Vercel, variabel `app` dipakai lewat api/vercel.py.
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     app.run(debug=True, host="127.0.0.1", port=5000)

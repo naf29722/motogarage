@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+
+{% block subtitle %}Kelola akun dan keamanan login{% endblock %}
+
+{% block content %}
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+    {% if category == 'success' %}
+    <div class="alert" role="status" style="background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.4);color:#86efac">{{ message }}</div>
+    {% else %}
+    <div class="alert" role="alert">{{ message }}</div>
+    {% endif %}
+  {% endfor %}
+{% endwith %}
+
+<section class="card">
+  <h2>Akun</h2>
+  <p class="muted-text" style="margin:0">Masuk sebagai <strong>{{ current_username }}</strong>.</p>
+</section>
+
+<section class="card">
+  <h2>Ganti Password</h2>
+  <form method="post" action="/account/password" class="form-grid">
+    <div class="field wide">
+      <label for="current_password">Password Saat Ini</label>
+      <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label for="new_password">Password Baru</label>
+      <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+      <small>Minimal 8 karakter.</small>
+    </div>
+    <div class="field">
+      <label for="confirm_password">Ulangi Password Baru</label>
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+    </div>
+    <div class="form-actions wide">
+      <button type="submit" class="btn primary">Simpan Password</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

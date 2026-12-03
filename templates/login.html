@@ -18,7 +18,7 @@
     <form method="post" class="login-form">
       <div class="field">
         <label for="username">Username</label>
-        <input id="username" name="username" autocomplete="username" required autofocus>
+        <input id="username" name="username" autocomplete="username" autocapitalize="none" required autofocus>
       </div>
       <div class="field">
         <label for="password">Password</label>
@@ -26,6 +26,12 @@
       </div>
       <button class="btn primary block" type="submit">Masuk</button>
     </form>
+
+    {% if allow_registration %}
+    <p class="muted-text" style="text-align:center;margin:18px 0 0">
+      Belum punya akun? <a href="/register" style="color:var(--accent-2)">Daftar</a>
+    </p>
+    {% endif %}
   </main>
 </body>
 </html>
